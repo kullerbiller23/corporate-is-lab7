@@ -108,13 +108,13 @@ docker compose exec web coverage report --fail-under=80
 docker compose exec web coverage html     # htmlcov/index.html на хосте
 ```
 
-`config/settings/test.py` использует `MD5PasswordHasher`, чтобы не тратить время на медленный хешер: 30 тестов идут около 0.6 с. Запуск без `--settings=config.settings.test` тоже корректен (около 3.8 с). `coverage` настроен в `pyproject.toml`; `.coverage` и `htmlcov/` в `.gitignore`.
+`config/settings/test.py` использует `MD5PasswordHasher`, чтобы не тратить время на медленный хешер: 32 теста идут около 0.6 с. Запуск без `--settings=config.settings.test` тоже корректен. `coverage` настроен в `pyproject.toml`; `.coverage` и `htmlcov/` в `.gitignore`.
 
 ## Тесты и покрытие
 
-- **30 тестов, все OK**: 12 тестов каталога из lab5, 2 теста корзины, 7 тестов сервисов заказов, 3 теста HTML-представлений заказов, 5 API-тестов JWT/заказов/прав и 1 дополнительный тест.
+- **32 теста, все OK**: 12 тестов каталога из lab5, 2 теста корзины, 7 тестов сервисов заказов, 3 теста HTML-представлений заказов, 5 API-тестов JWT/заказов/прав, 1 дополнительный тест и 2 теста hotfix-валидатора телефона.
 - Дополнительный тест: `cart/tests/test_api.py::CartApiStockLimitTests::test_patch_quantity_more_than_stock_is_limited` — `PATCH /api/cart/items/<id>/` с количеством 999 для товара с остатком 3 возвращает `quantity=3`, `count=3`, `total=3000.00`.
-- `coverage report` после дополнительного теста: **TOTAL 1022 statements, 136 missed, 87%**. Наименее покрыты `seed_catalog` (0%, демонстрационная команда), HTML-ветки корзины/заказов и admin-действия; критические сервисы заказов и API — 88–96%.
+- `coverage report` после hotfix: **TOTAL 1041 statements, 138 missed, 87%** (порог `--fail-under=80` пройден). Наименее покрыты `seed_catalog` (0%, демонстрационная команда), HTML-ветки корзины/заказов и admin-действия; критические сервисы заказов и API — 88–96%.
 - Проверено, что 29 исходных тестов после включения JWT дают ожидаемое изменение: тест отзыва каталога с анонимным POST теперь ждёт 401 вместо 403.
 
 ## Ручные проверки
@@ -156,7 +156,7 @@ docker compose exec web coverage html     # htmlcov/index.html на хосте
   - `mailpit` — интерфейс на `127.0.0.1:8026`.
 - Nginx: HTTP 301 → HTTPS, TLS с самоподписанным сертификатом, HTTP/2, gzip, `client_max_body_size 10m`, `X-Forwarded-Proto https`.
 - `config/health.py`: `/healthz/` выполняет `SELECT 1` и возвращает JSON `{"status": "ok", "version": __version__}`; `SECURE_REDIRECT_EXEMPT = [r"^healthz/$"]` пропускает healthcheck без HTTPS-редиректа.
-- `config/__init__.py` хранит `__version__`: до релиза 0.9.0, в релизе 1.0.0.
+- `config/__init__.py` хранит `__version__`: до релиза 0.9.0, в релизе 1.0.0, после hotfix — 1.0.1.
 
 ### `.env.prod` (не коммитится)
 
@@ -269,3 +269,25 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod exec db sh -c 'pg
 - `release/1.0.0` создана от `develop`; в ней `__version__ = "1.0.0"` и `CHANGELOG.md` (раздел `1.0.0` — 2026-12-19).
 - PR `release/1.0.0 → main` влит merge-коммитом; на коммит слияния в `main` поставлен аннотированный тег `v1.0.0`; ветка релиза влита обратно в `develop` PR merge-коммитом и удалена.
 - Стенд разворачивался из проверенного тега `v1.0.0`: `git checkout v1.0.0`, `APP_VERSION=1.0.0` в `.env.prod`, `docker compose ... up -d --build`; `/healthz/` → `{"status": "ok", "version": "1.0.0"}`. Данные стенда сохранились.
+
+### Hotfix 1.0.1
+
+- Ветка `hotfix/1.0.1` создана от `main` (не от `develop`), чтобы исправление попало в работающую версию без незавершённых изменений.
+- `orders/validators.py::normalize_phone()` приводит российские номера к `+7XXXXXXXXXX`: `+7 913 123-45-67`, `8 (913) 123-45-67`, `89131234567`, `9131234567` → `+79131234567`; короткие/иностранные/нечисловые значения → `ValidationError`.
+- `CheckoutForm.clean_phone()` использует валидатор (ошибка под полем формы); `CheckoutSerializer.validate_phone()` переводит Django `ValidationError` в DRF `ValidationError` (ответ 400 с ошибкой у поля `phone`). Это единое правило для HTML-формы и API.
+- `orders/tests/test_validators.py`: 2 теста (`SimpleTestCase`, `subTest`); API-тесты обновлены: телефон `8 (913) 000-00-00`, после заказа проверяется сохранённый `+79130000000`. Всего 32 теста, все OK.
+- `config/__init__.py` → `__version__ = "1.0.1"`; в `CHANGELOG.md` сверху добавлен раздел `[1.0.1] — 2026-12-19` с описанием исправления.
+- Коммиты: `fix(orders): normalize customer phone number` и `chore(release): 1.0.1`. PR `hotfix/1.0.1 → main` влит merge-коммитом, на коммит слияния поставлен аннотированный тег `v1.0.1`; затем hotfix влит в `develop` merge-коммитом (отдельный PR) и ветка удалена.
+- Стенд обновлён тегом `v1.0.1` (`APP_VERSION=1.0.1`, `up -d --build`): `/healthz/` → 1.0.1; новый заказ через HTTPS с телефоном `8 (913) 555-12-34` сохранён как `+79135551234`, некорректный номер отклоняется.
+
+### Откат и резервное копирование (проверено)
+
+- Откат версии: в `.env.prod` выставить `APP_VERSION=1.0.0`, выполнить `docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --no-build`; через несколько секунд `/healthz/` → `1.0.0`. Затем вернуть `APP_VERSION=1.0.1` и снова `up -d --no-build` → `1.0.1`. Образы `shop-web:1.0.0` и `shop-web:1.0.1` остаются локально, поэтому сборка не нужна. Откат кода без отката несовместимой схемы БД сломал бы приложение: миграции в hotfix не менялись, поэтому он безопасен.
+- Резервная копия: `pg_dump -Fc` внутри контейнера `db`, копия через `docker compose cp` в `backups/shop-1.0.1.dump` (вне Git/образа). Проверка: удалили строки `orders_orderstatuslog`, `orders_orderitem`, `orders_order` → заказов 0 → `pg_restore --clean --if-exists` → заказы и история вернулись. Файлы `backups/` и `nginx/certs/` игнорируются Git и Docker.
+
+### Git-flow лабораторной №7
+
+- `feature/prod-stack` → PR №1 в `develop` (merge commit `3c0d9cf`) → ветка удалена.
+- `release/1.0.0` → PR №2 в `main` (merge commit `3e191da`), аннотированный тег `v1.0.0`; обратный PR №3 `release/1.0.0 → develop` (merge commit `360f1c2`), ветка удалена.
+- `hotfix/1.0.1` → PR в `main` (merge commit), тег `v1.0.1`; PR обратно в `develop` (merge commit), ветка удалена.
+- В `git log --oneline --graph --all` видны слияния feature-, release- и hotfix-веток; `main` содержит релизы 1.0.0 и 1.0.1, `develop` — их обратные слияния.
