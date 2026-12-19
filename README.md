@@ -1,14 +1,15 @@
-# Corporate IS — Lab 6
+# Corporate IS — Lab 7
 
-Лабораторная работа №6: **Корзина, заказы и промокоды; JWT и права доступа в API; тесты и покрытие**.
+Лабораторная работа №7: **Прод-подобный стенд в Docker, релиз и hotfix по git-flow. Контрольная точка №1**.
 
-Интернет-магазин на Django: каталог из лабораторной №5 дополнен корзиной в базе, оформлением заказов в транзакции с блокировкой остатков, промокодами, письмами через Mailpit, личным кабинетом покупателя, панелью менеджера, JWT-аутентификацией REST API и тестами с покрытием. CRM-часть (сотрудники, отделы, пользователи) и каталог сохранены.
+Интернет-магазин на Django: каталог и поиск PostgreSQL, корзина, заказы с промокодами и письмами, личный кабинет, панель менеджера, REST API с JWT, тесты с покрытием. В лабораторной №7 добавлен production-подобный стенд: multi-stage образ, gunicorn, nginx с HTTPS, отдельный сервис миграций, healthcheck, релиз 1.0.0 по git-flow и hotfix 1.0.1.
 
 ## Стек
 
 - Python 3.13 в контейнере (`python:3.13-slim`), Python 3.15.2 на хосте для IDE/pre-commit
 - Django 6.1.4, Django REST Framework 3.18.3
 - `djangorestframework-simplejwt==5.5.1`, `django-filter==26.2`, `django-environ==0.14.0`, `psycopg2-binary==2.9.13`, `Pillow==13.0.0`
+- `gunicorn==26.2.0`, `nginx:1.29-alpine` (production-стенд)
 - PostgreSQL 16 (`pg_trgm`), Docker Compose, Mailpit (`axllent/mailpit`)
 - `django-debug-toolbar` 9.0.0 (dev), `ruff==0.17.1`, `pre-commit==4.7.0`, `coverage==7.16.2`
 
@@ -136,3 +137,135 @@ docker compose exec web coverage html     # htmlcov/index.html на хосте
 - `feature/cart-orders` → [PR №1](https://github.com/kullerbiller23/corporate-is-lab6/pull/1) → `develop` merge-коммитом; ветка удалена.
 - `feature/orders-api` → [PR №2](https://github.com/kullerbiller23/corporate-is-lab6/pull/2) → `develop` merge-коммитом; ветка удалена. В описании PR №2 явно указано изменение поведения API: анонимам теперь 401 вместо 403, `/api/employees/` требует право `view_employee` (закрыт для покупателей `StrictDjangoModelPermissions`).
 - Работа по-прежнему идёт через `ruff`/`pre-commit`; форматирование и миграции следуют правилам лабораторной №4.
+
+## Production-подобный стенд (лабораторная №7)
+
+### Образ и сервисы
+
+- `Dockerfile` содержит stages `base`, `dev`, `builder`, `prod`:
+  - `dev` — `requirements/dev.txt`, runserver, bind mount, как в lab4–6;
+  - `builder` — создаёт `/opt/venv` и ставит только `requirements/base.txt`;
+  - `prod` — копирует venv из builder, код от `app:app`, `DJANGO_SETTINGS_MODULE=config.settings.prod`, `ENTRYPOINT /app/docker/entrypoint.sh`, `CMD gunicorn config.wsgi:application -c docker/gunicorn.conf.py`. В образе нет `debug_toolbar`.
+- `docker/gunicorn.conf.py`: bind `0.0.0.0:8000`, 3 воркера (`GUNICORN_WORKERS`), timeout 30, access/error log в stdout/stderr.
+- `docker/entrypoint.sh` (LF, исполняемый): `collectstatic --noinput`, затем `exec "$@"`.
+- `docker-compose.prod.yml` (`name: shop-prod`) — сеть сервисов:
+  - `db` — PostgreSQL 16, healthcheck `pg_isready`, volumes `pgdata`, БЕЗ портов на хосте;
+  - `migrate` — тот же prod-образ, `entrypoint: []`, `python manage.py migrate --noinput`, `restart: "no"`, ждёт `db: service_healthy`;
+  - `web` — gunicorn, ждёт `migrate: service_completed_successfully`, healthcheck через `http://localhost:8000/healthz/`, volumes `static_data` и `media_data`;
+  - `nginx` — `nginx:1.29-alpine`, порты 80/443, ждёт `web: service_healthy`, отдаёт `/static/` и `/media/` из volumes, проксирует остальное на `web:8000`;
+  - `mailpit` — интерфейс на `127.0.0.1:8026`.
+- Nginx: HTTP 301 → HTTPS, TLS с самоподписанным сертификатом, HTTP/2, gzip, `client_max_body_size 10m`, `X-Forwarded-Proto https`.
+- `config/health.py`: `/healthz/` выполняет `SELECT 1` и возвращает JSON `{"status": "ok", "version": __version__}`; `SECURE_REDIRECT_EXEMPT = [r"^healthz/$"]` пропускает healthcheck без HTTPS-редиректа.
+- `config/__init__.py` хранит `__version__`: до релиза 0.9.0, в релизе 1.0.0.
+
+### `.env.prod` (не коммитится)
+
+Создать `.env.prod` из `.env.prod.example`, заменить `change-me`, сгенерировать отдельные секреты:
+
+```powershell
+Copy-Item .env.prod.example .env.prod
+python -c "import secrets; print(secrets.token_urlsafe(50))"
+```
+
+| Переменная | Назначение |
+|---|---|
+| `APP_VERSION` | тег образа `shop-web:<APP_VERSION>`; им управляется версия стенда |
+| `SECRET_KEY` | ключ Django для стенда (не равен ключу dev) |
+| `ALLOWED_HOSTS` | `localhost` |
+| `CSRF_TRUSTED_ORIGINS` | `https://localhost` |
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | база `shop` и пароль стенда |
+| `GUNICORN_WORKERS` | число рабочих процессов gunicorn |
+| `LOG_LEVEL` | уровень логов приложений |
+
+`.env.prod`, `nginx/certs/` и `backups/` — в `.gitignore` и `.dockerignore`. `.env.prod.example` (без секретов) — в репозитории.
+
+### Сертификат и запуск
+
+Сертификат для `localhost` (Git Bash):
+
+```bash
+mkdir -p nginx/certs
+openssl req -x509 -nodes -newkey rsa:2048 -days 365 \
+  -keyout nginx/certs/localhost.key -out nginx/certs/localhost.crt \
+  -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+```
+
+На Windows путь `/CN=localhost` может преобразоваться MSYS; тогда используйте `MSYS_NO_PATHCONV=1` или `-subj "//CN=localhost"`.
+
+Поднять стенд одной командой (нужны свободные порты 80 и 443):
+
+```powershell
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+docker compose -f docker-compose.prod.yml --env-file .env.prod ps -a
+```
+
+Порядок запуска: `db` (healthy) → `migrate` (Exited 0) → `web` (healthy) → `nginx`; отдельно `mailpit`. После первого запуска наполнить отдельную базу стенда:
+
+```powershell
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec web python manage.py seed_catalog --images
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec web python manage.py setup_groups
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec web python manage.py createsuperuser
+```
+
+Адреса:
+
+- <https://localhost/> — магазин по HTTPS (самоподписанный сертификат: в браузере принять риск);
+- <https://localhost/admin/> — admin;
+- <https://localhost/healthz/> — статус и версия;
+- <http://localhost:8026/> — Mailpit стенда;
+- <http://localhost/> — 301 на HTTPS.
+
+Браузер может помнить HSTS для localhost из-за `Strict-Transport-Security: max-age=60` и минуту открывать dev `http://localhost:8000` по HTTPS; для разработки используйте `http://127.0.0.1:8000`.
+
+### Повседневные команды управления стендом
+
+```powershell
+# пересобрать/поднять выбранную версию
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+# переключить версию без сборки (образ уже есть)
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --no-build
+# остановить, сохранив данные
+docker compose -f docker-compose.prod.yml --env-file .env.prod down
+# ЛОГИ
+docker compose -f docker-compose.prod.yml --env-file .env.prod logs -f web
+# проверка
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T web python manage.py check --deploy
+# тесты
+docker compose exec web python manage.py test --settings=config.settings.test
+```
+
+### Проверка стенда (выполнено)
+
+- `curl.exe -I http://localhost/` → `HTTP 301`, `Location: https://localhost/`, сервер `nginx/1.29.8`.
+- `curl.exe -sk https://localhost/healthz/` → `{"status": "ok", "version": "0.9.0"}` (до релиза); HTTPS-ответ главной содержит `Strict-Transport-Security: max-age=60; includeSubDomains; preload`, `X-Frame-Options: DENY`.
+- `https://localhost/static/admin/css/base.css` → 200 `text/css`, `Expires`/`Cache-Control` от nginx; картинка `/media/products/2026/12/kt-001.png` → 200 `image/png` (nginx).
+- `manage.py check --deploy` в prod-контейнере → `System check identified no issues (0 silenced).`
+- `docker compose ... exec web python -c "import debug_toolbar"` → `ModuleNotFoundError` (dev-зависимостей нет), `id` → `uid=1000(app)`.
+- `docker images shop-web` → `shop-web:0.9.0` (315 MB).
+- Реальная HTTPS-покупка через nginx с включённым CSRF: регистрация `buyer_prod`, добавление KT-001, checkout курьером с адресом → создан заказ №1; письмо появилось в Mailpit стенда (0→1); поддельный `Origin: https://evil.example` → 403.
+
+### Резервное копирование и восстановление
+
+```powershell
+mkdir backups
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec db sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc -f /tmp/shop.dump'
+docker compose -f docker-compose.prod.yml --env-file .env.prod cp db:/tmp/shop.dump backups/shop-1.0.1.dump
+```
+
+Проверка восстановления (на копии стенда):
+
+```powershell
+# имитация аварии: удалить заказы
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec db sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "DELETE FROM orders_orderstatuslog; DELETE FROM orders_orderitem; DELETE FROM orders_order;"'
+# восстановление
+docker compose -f docker-compose.prod.yml --env-file .env.prod cp backups/shop-1.0.1.dump db:/tmp/restore.dump
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec db sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists /tmp/restore.dump'
+```
+
+`backups/` не коммитится и не попадает в образ. Копию проверяли полным циклом: удалили заказы → `pg_restore` → заказы и история вернулись.
+
+### Релиз 1.0.0
+
+- `release/1.0.0` создана от `develop`; в ней `__version__ = "1.0.0"` и `CHANGELOG.md` (раздел `1.0.0` — 2026-12-19).
+- PR `release/1.0.0 → main` влит merge-коммитом; на коммит слияния в `main` поставлен аннотированный тег `v1.0.0`; ветка релиза влита обратно в `develop` PR merge-коммитом и удалена.
+- Стенд разворачивался из проверенного тега `v1.0.0`: `git checkout v1.0.0`, `APP_VERSION=1.0.0` в `.env.prod`, `docker compose ... up -d --build`; `/healthz/` → `{"status": "ok", "version": "1.0.0"}`. Данные стенда сохранились.
